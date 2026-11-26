@@ -1,110 +1,232 @@
-import os
-import torch
-from PIL import Image
+"""
+Filtrage des images Mapillary avant la détection YOLO.
 
-# 1. Détection automatique du matériel et choix de la stratégie
-if torch.cuda.is_available():
-    device = "cuda"
-    model_type = "blip2"
-    dtype = torch.float16
-elif torch.backends.mps.is_available():
-    device = "mps"
-    model_type = "blip2"
-    dtype = torch.float16
-else:
-    device = "cpu"
-    model_type = "clip"
-    dtype = torch.float32
+Objectif (sujet, section 4 et annexe B) : ne conserver que les images prises
+depuis la voie de circulation, et écarter les parkings (véhicules stationnés),
+les vues d'intérieur et les vues non exploitables (aériennes, trop éloignées).
 
-print(f"⚙️ Appareil : {device.upper()} | Modèle sélectionné : {model_type.upper()}")
+Deux modèles vision-langage sont possibles :
+  - BLIP-2 (Salesforce/blip2-opt-2.7b) : on lui pose une question oui/non.
+    Recommandé par le sujet, mais lourd (~15 Go en float32) : utilisé par
+    défaut seulement si un GPU est disponible.
+  - CLIP (openai/clip-vit-base-patch32) : classification « zero-shot » de
+    l'image parmi plusieurs descriptions textuelles. Léger, utilisé sur CPU.
 
-# 2. Chargement conditionnel du modèle et du processeur
-if model_type == "blip2":
-    from transformers import Blip2Processor, Blip2ForConditionalGeneration
-    
-    model_name = "Salesforce/blip2-opt-2.7b" #
-    print(f"Chargement de BLIP-2 ({model_name}) sur {device} en float16...")
-    processor = Blip2Processor.from_pretrained(model_name)
-    model = Blip2ForConditionalGeneration.from_pretrained(
-        model_name, 
-        torch_dtype=dtype,
-        low_cpu_mem_usage=True
-    ).to(device)
-    model.eval()
+Règles de décision (à expliciter dans la présentation) :
+  - BLIP-2 : image conservée si la réponse générée commence par « yes ».
+  - CLIP   : image conservée si la description « scène de circulation » est la
+             plus probable ET que sa probabilité dépasse SEUIL_CLIP.
 
-else:
-    from transformers import CLIPProcessor, CLIPModel
-    
-    model_name = "openai/clip-vit-base-patch32"
-    print(f"Chargement de CLIP ({model_name}) sur CPU...")
-    processor = CLIPProcessor.from_pretrained(model_name)
-    model = CLIPModel.from_pretrained(model_name).to(device)
-    model.eval()
+Chaque décision est enregistrée dans un CSV (image, décision, score/réponse)
+pour pouvoir vérifier le filtrage sur un échantillon, comme le demande le sujet.
 
-# 3. Fonction de filtrage hybride
+Utilisation autonome (pour les tests) :
+    python src/filtrage.py DOSSIER_IMAGES [-s DOSSIER_SORTIE] [-m auto|clip|blip2]
+
+Références à citer :
+  - https://huggingface.co/Salesforce/blip2-opt-2.7b
+  - https://huggingface.co/openai/clip-vit-base-patch32
+  - https://huggingface.co/docs/transformers
+"""
+
+import argparse
+import csv
 import os
 import shutil
+
 import torch
 from PIL import Image
 
-# ... [garder le bloc d'initialisation du modèle CLIP / BLIP-2] ...
+EXTENSIONS_IMAGES = (".png", ".jpg", ".jpeg")
 
-def filter_and_save_images(input_dir, output_dir="./images_valides"):
-    # Création du dossier de destination s'il n'existe pas
-    os.makedirs(output_dir, exist_ok=True)
-    
-    valid_images = []
-    
-    if model_type == "blip2":
-        prompt = "Question: Is this a street scene viewed from a road? Answer yes or no." #[cite: 6]
-    else:
-        candidate_labels = [
-            "a photo of a street scene viewed from a road with driving traffic", #[cite: 3, 4]
-            "a photo of a parking lot or parked cars in a parking zone",           #[cite: 3, 4]
-            "an indoor view or non-road perspective"                              #[cite: 3]
-        ]
+# --- Paramètres BLIP-2 -------------------------------------------------------
+NOM_BLIP2 = "Salesforce/blip2-opt-2.7b"
+# Question reprise mot pour mot du sujet (annexe B).
+QUESTION_BLIP2 = (
+    "Question: Is this a street scene viewed from a road? "
+    "Answer yes or no."
+)
 
-    for filename in os.listdir(input_dir):
-        if filename.lower().endswith(('.png', '.jpg', '.jpeg')):
-            image_path = os.path.join(input_dir, filename)
-            
-            try:
-                raw_image = Image.open(image_path).convert("RGB")
-                
-                # Evaluation selon le modèle actif
-                if model_type == "blip2":
-                    inputs = processor(images=raw_image, text=prompt, return_tensors="pt").to(device, dtype)
-                    with torch.no_grad():
-                        outputs = model.generate(**inputs, max_new_tokens=5)
-                    answer = processor.decode(outputs[0], skip_special_tokens=True).strip().lower()
-                    is_valid = "yes" in answer
-                    log_msg = f"BLIP-2 -> {answer}"
-                else:
-                    inputs = processor(text=candidate_labels, images=raw_image, return_tensors="pt", padding=True).to(device)
-                    with torch.no_grad():
-                        outputs = model(**inputs)
-                        probs = outputs.logits_per_image.softmax(dim=1)[0]
-                    traffic_prob = probs[0].item()
-                    parking_prob = probs[1].item()
-                    is_valid = (traffic_prob > parking_prob) and (traffic_prob > 0.45)
-                    log_msg = f"CLIP -> Score route : {traffic_prob:.2%}"
+# --- Paramètres CLIP ---------------------------------------------------------
+NOM_CLIP = "openai/clip-vit-base-patch32"
+# Le sujet ne fournit pas de libellés pour CLIP : ils traduisent ses critères.
+# Le premier est la classe « à conserver » (reprend la question BLIP-2), les
+# autres décrivent les cas à écarter cités dans le sujet.
+# Attention : CLIP comprend mal les négations (« a photo that does not show a
+# road » est rapproché des photos de route) : chaque cas à rejeter est donc
+# décrit positivement.
+LIBELLES_CLIP = [
+    "a photo of a street scene viewed from a road with traffic",   # à garder (fig. 3)
+    "a photo of a parking lot with parked cars",                   # parking (fig. 2)
+    "a photo of the interior of a car or of a building",           # intérieur
+    "an aerial view or a distant landscape",                       # trop éloignée
+    "a close-up photo of an object, a person or a wall",           # pas une scène de circulation
+]
+NOMS_COURTS_CLIP = ["route", "parking", "interieur", "eloignee", "hors_circulation"]
+SEUIL_CLIP = 0.45
 
-                # Copie physique de l'image si elle est validée
-                if is_valid:
-                    dest_path = os.path.join(output_dir, filename)
-                    shutil.copy(image_path, dest_path)
-                    valid_images.append(dest_path)
-                    print(f"✅ {filename} : Conservée et copiée vers {output_dir}")
-                else:
-                    print(f"❌ {filename} : Rejetée ({log_msg})")
-                    
-            except Exception as e:
-                print(f"⚠️ Erreur avec {filename}: {e}")
-                
-    return valid_images
 
-# Exécution
-dossier_images = r"C:\Users\konan\OneDrive\Bureau\5A-IMDS\Projet Polycompetence\students\students\0rTwCg1mDAHYPkcbp-5MLA"
-images_valides = filter_and_save_images(dossier_images, r"C:\Users\konan\OneDrive\Bureau\5A-IMDS\Projet Polycompetence\students\students\images_valides")
+class FiltreImages:
+    """Charge un VLM une seule fois et décide si une image est exploitable."""
 
-print(f"\nFiltrage terminé : {len(images_valides)} images conservées pour le passage sous YOLO.")
+    def __init__(self, modele="auto"):
+        # Choix du matériel
+        if torch.cuda.is_available():
+            self.device = "cuda"
+        elif torch.backends.mps.is_available():
+            self.device = "mps"
+        else:
+            self.device = "cpu"
+
+        # Choix du modèle : BLIP-2 si GPU, sinon CLIP (sauf choix explicite)
+        if modele == "auto":
+            modele = "clip" if self.device == "cpu" else "blip2"
+        if modele not in ("clip", "blip2"):
+            raise ValueError(f"Modèle inconnu : {modele} (attendu : auto, clip, blip2)")
+        self.modele = modele
+
+        # float16 uniquement sur GPU (le CPU ne le gère pas bien)
+        self.dtype = torch.float32 if self.device == "cpu" else torch.float16
+
+        print(f"⚙️ Appareil : {self.device.upper()} | Modèle : {self.modele.upper()}")
+        if self.modele == "blip2":
+            self._charger_blip2()
+        else:
+            self._charger_clip()
+        self.model.eval()
+
+    def _charger_blip2(self):
+        from transformers import Blip2ForConditionalGeneration, Blip2Processor
+
+        print(f"Chargement de BLIP-2 ({NOM_BLIP2})...")
+        if self.device == "cpu":
+            print("⚠️ BLIP-2 sur CPU : très lent et ~15 Go de RAM nécessaires.")
+        self.processor = Blip2Processor.from_pretrained(NOM_BLIP2)
+        self.model = Blip2ForConditionalGeneration.from_pretrained(
+            NOM_BLIP2, torch_dtype=self.dtype, low_cpu_mem_usage=True
+        ).to(self.device)
+
+    def _charger_clip(self):
+        from transformers import CLIPModel, CLIPProcessor
+
+        print(f"Chargement de CLIP ({NOM_CLIP})...")
+        self.processor = CLIPProcessor.from_pretrained(NOM_CLIP)
+        self.model = CLIPModel.from_pretrained(NOM_CLIP).to(self.device)
+
+    def evaluer(self, image):
+        """Retourne (est_valide, detail) pour une image PIL en RGB."""
+        if self.modele == "blip2":
+            return self._evaluer_blip2(image)
+        return self._evaluer_clip(image)
+
+    def _evaluer_blip2(self, image):
+        inputs = self.processor(images=image, text=QUESTION_BLIP2, return_tensors="pt")
+        inputs = inputs.to(self.device, self.dtype)  # seuls les tenseurs flottants changent de type
+        with torch.no_grad():
+            sortie = self.model.generate(**inputs, max_new_tokens=5)
+        sortie = sortie.cpu()
+        inputs = {k: v.cpu() for k, v in inputs.items()}
+        # Selon la version de transformers, la sortie de generate() commence ou
+        # non par les jetons de la question. On ne décode que les jetons
+        # générés : sinon le « yes » de « Answer yes or no » ferait accepter
+        # toutes les images.
+        entree = inputs["input_ids"][0]
+        sortie = sortie[0]
+        if len(sortie) > len(entree) and torch.equal(sortie[: len(entree)], entree):
+            sortie = sortie[len(entree):]
+        reponse = self.processor.decode(sortie, skip_special_tokens=True).strip().lower()
+        # Règle de décision : la réponse doit commencer par « yes »
+        est_valide = reponse.startswith("yes")
+        return est_valide, f"reponse='{reponse}'"
+
+    def _evaluer_clip(self, image):
+        inputs = self.processor(
+            text=LIBELLES_CLIP, images=image, return_tensors="pt", padding=True
+        ).to(self.device)
+        with torch.no_grad():
+            sortie = self.model(**inputs)
+        probas = sortie.logits_per_image.softmax(dim=1)[0].tolist()
+        p_route = probas[0]
+        # Conservée si « route » est la classe la plus probable et assez sûre
+        est_valide = p_route == max(probas) and p_route > SEUIL_CLIP
+        detail = " ".join(f"{n}={p:.0%}" for n, p in zip(NOMS_COURTS_CLIP, probas))
+        return est_valide, detail
+
+
+def filtrer_images(dossier_entree, dossier_sortie, filtre=None, fichier_log=None):
+    """
+    Copie dans dossier_sortie les images de dossier_entree jugées exploitables.
+
+    filtre      : instance de FiltreImages (créée si None, modèle « auto »).
+    fichier_log : CSV des décisions (par défaut dossier_sortie/filtrage_log.csv).
+    Retourne la liste des chemins des images conservées.
+    """
+    if not os.path.isdir(dossier_entree):
+        raise FileNotFoundError(f"Dossier introuvable : {dossier_entree}")
+    os.makedirs(dossier_sortie, exist_ok=True)
+    if filtre is None:
+        filtre = FiltreImages()
+    if fichier_log is None:
+        fichier_log = os.path.join(dossier_sortie, "filtrage_log.csv")
+
+    fichiers = sorted(
+        f for f in os.listdir(dossier_entree) if f.lower().endswith(EXTENSIONS_IMAGES)
+    )
+    images_valides = []
+    lignes_log = []
+
+    for nom in fichiers:
+        chemin = os.path.join(dossier_entree, nom)
+        try:
+            with Image.open(chemin) as img:
+                image = img.convert("RGB")
+            est_valide, detail = filtre.evaluer(image)
+        except Exception as e:  # image corrompue, erreur du modèle...
+            print(f"⚠️ {nom} : erreur ({e})")
+            lignes_log.append([nom, "erreur", str(e)])
+            continue
+
+        if est_valide:
+            destination = os.path.join(dossier_sortie, nom)
+            shutil.copy2(chemin, destination)
+            images_valides.append(destination)
+            print(f"✅ {nom} : conservée ({detail})")
+        else:
+            print(f"❌ {nom} : rejetée ({detail})")
+        lignes_log.append([nom, "conservee" if est_valide else "rejetee", detail])
+
+    # Journal des décisions, pour vérifier le filtrage à la main
+    with open(fichier_log, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f, delimiter=";")
+        writer.writerow(["image", "decision", f"detail_{filtre.modele}"])
+        writer.writerows(lignes_log)
+
+    print(
+        f"\nFiltrage terminé : {len(images_valides)}/{len(fichiers)} images conservées."
+        f"\nJournal des décisions : {fichier_log}"
+    )
+    return images_valides
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Filtre les images pour ne garder que les scènes de circulation."
+    )
+    parser.add_argument("dossier", help="dossier contenant les images à filtrer")
+    parser.add_argument(
+        "-s", "--sortie", default=None,
+        help="dossier des images conservées (défaut : <dossier>_valides)",
+    )
+    parser.add_argument(
+        "-m", "--modele", choices=["auto", "clip", "blip2"], default="auto",
+        help="modèle de filtrage (défaut : auto = BLIP-2 si GPU, sinon CLIP)",
+    )
+    args = parser.parse_args()
+
+    dossier = os.path.normpath(args.dossier)
+    sortie = args.sortie or dossier + "_valides"
+    filtrer_images(dossier, sortie, FiltreImages(args.modele))
+
+
+if __name__ == "__main__":
+    main()
