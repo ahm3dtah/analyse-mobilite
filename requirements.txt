@@ -8,3 +8,7 @@ python-dotenv>=1.0,<2
 torch>=2.1
 transformers>=4.40
 pillow>=10
+streamlit>=1.40
+mercantile>=1.2
+vt2geojson>=0.2
+mapbox-vector-tile>=2.0

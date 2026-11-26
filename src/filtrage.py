@@ -69,7 +69,8 @@ SEUIL_CLIP = 0.45
 class FiltreImages:
     """Charge un VLM une seule fois et décide si une image est exploitable."""
 
-    def __init__(self, modele="auto"):
+    def __init__(self, modele="auto", seuil=SEUIL_CLIP):
+        self.seuil = seuil  # seuil de probabilité « route » (CLIP uniquement)
         # Choix du matériel
         if torch.cuda.is_available():
             self.device = "cuda"
@@ -148,17 +149,20 @@ class FiltreImages:
         probas = sortie.logits_per_image.softmax(dim=1)[0].tolist()
         p_route = probas[0]
         # Conservée si « route » est la classe la plus probable et assez sûre
-        est_valide = p_route == max(probas) and p_route > SEUIL_CLIP
+        est_valide = p_route == max(probas) and p_route > self.seuil
         detail = " ".join(f"{n}={p:.0%}" for n, p in zip(NOMS_COURTS_CLIP, probas))
         return est_valide, detail
 
 
-def filtrer_images(dossier_entree, dossier_sortie, filtre=None, fichier_log=None):
+def filtrer_images(dossier_entree, dossier_sortie, filtre=None, fichier_log=None,
+                   progression=None):
     """
     Copie dans dossier_sortie les images de dossier_entree jugées exploitables.
 
     filtre      : instance de FiltreImages (créée si None, modèle « auto »).
     fichier_log : CSV des décisions (par défaut dossier_sortie/filtrage_log.csv).
+    progression : fonction optionnelle appelée après chaque image avec
+                  (indice, total, nom, decision, detail) — utilisée par l'interface.
     Retourne la liste des chemins des images conservées.
     """
     if not os.path.isdir(dossier_entree):
@@ -175,7 +179,7 @@ def filtrer_images(dossier_entree, dossier_sortie, filtre=None, fichier_log=None
     images_valides = []
     lignes_log = []
 
-    for nom in fichiers:
+    for i, nom in enumerate(fichiers, start=1):
         chemin = os.path.join(dossier_entree, nom)
         try:
             with Image.open(chemin) as img:
@@ -184,6 +188,8 @@ def filtrer_images(dossier_entree, dossier_sortie, filtre=None, fichier_log=None
         except Exception as e:  # image corrompue, erreur du modèle...
             print(f"⚠️ {nom} : erreur ({e})")
             lignes_log.append([nom, "erreur", str(e)])
+            if progression:
+                progression(i, len(fichiers), nom, "erreur", str(e))
             continue
 
         if est_valide:
@@ -193,7 +199,10 @@ def filtrer_images(dossier_entree, dossier_sortie, filtre=None, fichier_log=None
             print(f"✅ {nom} : conservée ({detail})")
         else:
             print(f"❌ {nom} : rejetée ({detail})")
-        lignes_log.append([nom, "conservee" if est_valide else "rejetee", detail])
+        decision = "conservee" if est_valide else "rejetee"
+        lignes_log.append([nom, decision, detail])
+        if progression:
+            progression(i, len(fichiers), nom, decision, detail)
 
     # Journal des décisions, pour vérifier le filtrage à la main
     with open(fichier_log, "w", newline="", encoding="utf-8") as f:

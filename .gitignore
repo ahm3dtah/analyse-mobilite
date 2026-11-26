@@ -14,3 +14,5 @@ output/
 
 # Fichiers temporaires
 .pytest_cache/
+# Poids des modèles YOLO (téléchargés automatiquement)
+*.pt
